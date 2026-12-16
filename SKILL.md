@@ -1,0 +1,8 @@
+---
+name: native-ppt-template-adapter
+description: Generate editable slides from a real academic PPT template; ground figures in source evidence, verify actual native slots, and export real PDF and PNG.
+---
+Read case, task and workorder before using this Skill. Resolve the real template, source files, case ID, required slide count/time and output schema. Run python adapt.py inspect TARGET and use the returned master/layout and writable native slots. Do not infer editable slots from a layout description; footer/date/number are often not instantiated.
+Build a compact plan (METHOD.md) with one claim per slide, precise source keys, all required figures, and notes/time. For a result image, pick a free native picture/object slot. A required missing figure is an exception; never flatten a slide or invent a chart/value. Keep prose editable.
+Run python adapt.py build CASE PLAN INPUT_ROOT OUTPUT. Check result.json and open the native PPTX and actual exported PDF/PNGs. Inspect page legibility and factual traceability independently. A validated export is not evidence that a missing figure was supplied. Copy relevant audit information to any exact case-specific fields; do not overwrite genuine earlier partial state with a false success.
+For an explicit starting deck, inspect with --starting and map each source object through adapt mode (METHOD.md); preserve the original, text and notes. Charts, groups, cropped images or rewrites unsupported by the helper must be reported partial unless independently preserved and verified. Only claim complete when the actual workorder and representations pass all checks.
