@@ -9,6 +9,7 @@ import pptx, sys
 from audit import zone, audit as verify
 import flow
 from pptx import Presentation
+from pptx.shapes.placeholder import PicturePlaceholder
 from pptx.enum.shapes import PP_PLACEHOLDER as P
 from pptx.enum.text import PP_ALIGN, MSO_AUTO_SIZE, MSO_ANCHOR
 from pptx.oxml.xmlchemy import OxmlElement
@@ -164,33 +165,114 @@ def assets(row):
 def media_type(item):
     return P.TABLE if 'rows' in item else P.CHART if 'chart' in item else P.PICTURE
 
-def choose(layouts,row,index,candidate=None):
-    """Rank instantiated geometry, with no dependence on layout names or ordering."""
-    items=assets(row)
-    visual=bool(items)
-    native=media_type(items[0]).name if len(items)==1 else None
-    cover=index==0 and not visual and units(str(row.get('body','')))<105
-    def score(layout):
-        title=body=picture=subtitle=second=bonus=0
-        _,_,w,h=layout['safe']
-        for typ,*r in layout['slots'].values():
-            x,y,a,b=trim(layout['safe'],r)
-            if min(a,b)<30 or any(overlap((x,y,a,b),z) for z in layout['reserved']): continue
-            size=a*b/(w*h)
-            if native and min(a,b)>70:
-                if typ==native: bonus=max(bonus,3)
-                elif typ=='OBJECT': bonus=max(bonus,.65)
-            if typ in ('TITLE','CENTER_TITLE'):
-                title=max(title,a/w*min(1,b/65))
-            elif typ in ('BODY','OBJECT','SUBTITLE'):
-                body,second=sorted([body,second,size],reverse=True)[:2]
-                if typ=='SUBTITLE': subtitle=1
-            elif typ=='PICTURE': picture=max(picture,size)
-        direction=-1 if layout['vertical']!=bool(row.get('vertical')) else 0
-        split=2.4*max(second,picture) if visual and row.get('body') else 0
-        return bonus+direction+title+2*max(body,picture if visual else 0)+(1.15 if cover else -1)*subtitle+split
-    if candidate is not None: return score(layouts[candidate])
-    return max(range(len(layouts)),key=lambda j:score(layouts[j]))
+def media_slots(media,available,wanted=None):
+    """Assign distinct safe slots, preferring specific types before generic objects."""
+    used=[]
+    result=[]
+    for i,item in enumerate(media):
+        typ=media_type(item).name
+        pin=item.get('slot',wanted if not i else None)
+        pool=[(k,t,r) for k,t,r in available if t in (typ,'OBJECT') and min(r[2:])>70
+              and not any(overlap(r,a) for a in used)]
+        if not pool:
+            result.append(None)
+            continue
+        k,_,r=min(pool,key=lambda v:(v[0]!=pin,v[1]!=typ,-v[2][2]*v[2][3],v[2][1],v[2][0]))
+        result.append((k,r))
+        used.append(r)
+    if len(media)>1 and not any('slot' in item for item in media) and wanted is None:
+        # Match source sequence to reading order, independent of idx and slot area.
+        if all(media_type(item)==P.PICTURE for item in media) and all(result):
+            band=min(r[3] for _,r in result)/2
+            top=min(r[1] for _,r in result)
+            result.sort(key=lambda v:(round((v[1][1]-top)/band),v[1][0]))
+    return result
+
+def columns(seq,slots,minimum):
+    """Maximize the weaker column, then balance heights without orphaning children."""
+    cuts=[i for i,p in enumerate(seq) if i and (not isinstance(p,dict) or not p.get('level'))]
+    if not cuts or minimum>=22: return None
+    pairs=[]
+    for (k,a),(j,b) in combinations(sorted(slots,key=lambda v:v[1][0]),2):
+        if a[0]+a[2]>b[0]+1 or abs(a[1]-b[1])>min(a[3],b[3])*.22: continue
+        pairs.append((k,a,j,b))
+    if not pairs: return None
+    for pt in range(22,max(13,minimum),-1):
+        heights={}
+        def prefix(w):
+            if w not in heights:
+                total=[0]
+                for p in seq: total.append(total[-1]+flow.height([p],w,pt)+4)
+                heights[w]=total
+            return heights[w]
+        fits=[]
+        for k,a,j,b in pairs:
+            left,right=prefix(a[2]),prefix(b[2])
+            for cut in cuts:
+                u,v=left[cut]/a[3],(right[-1]-right[cut])/b[3]
+                if max(u,v)<=1: fits.append((max(u,v),abs(u-v),k,j,cut,pt))
+        if fits: return min(fits)[2:]
+    return None
+
+def choose(catalog,row,index,master=None):
+    """Compare actual single and paired regions across eligible masters."""
+    media=assets(row)
+    seq=flow.lines(row.get('body') or [])
+    volume=sum(units(p['text'] if isinstance(p,dict) else str(p)) for p in seq)
+    long=not media and (len(seq)>=6 or len(seq)>1 and volume>=120)
+    cover=not index and not media and not long and volume<105 and len(seq)<=3
+    ranks=[]
+    for m,data in enumerate(catalog):
+        if master is not None and master!=m: continue
+        for l in data['layouts']:
+            area=l['safe']
+            _,_,w,h=area
+            title=body=picture=subtitle=bonus=0
+            free=[]
+            bodies=[]
+            for k,(typ,*raw) in l['slots'].items():
+                r=trim(area,raw)
+                x,y,a,b=r
+                if min(a,b)<30 or any(overlap(r,z) for z in l['reserved']): continue
+                size=a*b/(w*h)
+                if typ in ('TITLE','CENTER_TITLE'):
+                    title=max(title,a/w*min(1,b/65))
+                elif typ in ('BODY','OBJECT','SUBTITLE'):
+                    body=max(body,size)
+                    if typ=='SUBTITLE': subtitle=1
+                    else: bodies.append((k,r))
+                elif typ=='PICTURE': picture=max(picture,size)
+                free.append((k,typ,r))
+            direction=-1 if l['vertical']!=bool(row.get('vertical')) else 0
+            if media:
+                matched=[p for p in media_slots(media,free) if p]
+                if len(media)==1 and matched:
+                    bonus=3 if l['slots'][matched[0][0]][0]==media_type(media[0]).name else .65
+                elif len(media)>1 and matched:
+                    bonus=3*len(matched)/len(media)+2*min(r[2]*r[3] for _,r in matched)/(w*h)
+                if seq:
+                    space=max((r[2]*r[3] for _,r in bodies if not any(overlap(r,v) for _,v in matched)),default=0)
+                    bonus+=2.4*space/(w*h)
+            score=bonus+direction+title+2*max(body,picture if media else 0)+(1.15 if cover else -1)*subtitle
+            size=0
+            if long and bodies:
+                r=max((v for _,v in bodies),key=lambda v:v[2]*v[3])
+                size=next((pt for pt in range(22,13,-1) if flow.height(seq,r[2],pt)<=r[3]-4),0)
+                score+=size/10
+            ranks.append((score,m,l['layout'],bodies,size))
+    winner=max(ranks,key=lambda v:v[0])
+    best_single=winner[4]
+    if long and best_single<22:
+        options=[]
+        for score,m,j,bodies,_ in ranks:
+            pair=columns(seq,bodies,best_single)
+            if pair:
+                second=min(a*b for k,(_,_,a,b) in bodies if k in pair[:2])
+                options.append((pair[3],second,score,m,j,pair))
+        if options:
+            _,_,_,m,j,split=max(options)
+            return m,j,split
+    return winner[1],winner[2],None
 
 def xml(parent,tag,**attrs):
     e=OxmlElement('a:'+tag)
@@ -200,12 +282,13 @@ def xml(parent,tag,**attrs):
 
 units=flow.units
 
-def write_text(tf,value,rect,fonts,role,flags,align=None,literal=False,repair=False):
+def write_text(tf,value,rect,fonts,role,flags,align=None,literal=False,repair=False,limit=None):
     seq=value if isinstance(value,list) else str(value).split('\n')
     if not seq: raise ValueError('empty text plan')
     lines=[p if isinstance(p,dict) else {'text':str(p)} for p in seq]
     title=role=='title'
-    high,low={'title':(32,20),'body':(21,14),'caption':(15,11),'cell':(19,11)}[role]
+    high,low={'title':(32,20),'body':(22,14),'caption':(15,11),'cell':(19,11)}[role]
+    if limit: high=min(high,limit)
     h=rect[3]-4
     if repair: high=max(low,high-3); h*=.93
     def height(pt): return flow.height(lines,rect[2],pt)
@@ -340,13 +423,17 @@ def compose(deck,slide,row,q,refs,fonts):
     if row.get('title'):
         if t in text:flags.append('conflicting title and explicit slot')
         text[t]=row['title']
-    if row.get('body'):
-        if q['auto_layout'] and len(bodies)>1 and (row.get('figures') or row.get('media') or row.get('figure') or row.get('table')):
-            b=bodies[1]
+    media=assets(row)
+    pair=q.get('columns')
+    if pair:
+        left,right,cut,_=pair
+        seq=flow.lines(row['body'])
+        text[left],text[right]=seq[:cut],seq[cut:]
+    elif row.get('body'):
+        if q['auto_layout'] and len(bodies)>1 and media:
+            b=next((k for k in bodies if slots[k].placeholder_format.type==P.BODY and slots[k].height.pt>70),bodies[-1])
         if b in text: flags.append('conflicting body and explicit slot')
         text[b]=row['body']
-    media=assets(row)
-    slot=None
     tags=list(dict.fromkeys(row.get('sources',[])+[a.get('source') for a in media]))
     if not tags or not all(refs.get(k) for k in tags): flags.append('unresolved evidence')
     q.update(sources={k:refs.get(k) for k in tags if k},claim=row.get('claim') or text.get(t),seconds=row.get('seconds'))
@@ -367,22 +454,18 @@ def compose(deck,slide,row,q,refs,fonts):
             rects[k]=(x,y,w,h*.18) if k==t else (x,y+h*.21,w,h*.79)
             q['changes'].append(f'fallback editable text box {k}')
         else: flags.append(f'no text slot {k}')
-    # Prefer a separate native bay, then partition the occupied body slot.
+    # Prefer distinct native slots before partitioning the remaining space.
+    assigned=[]
     if media:
         wanted=row.get('media_slot',media[0].get('slot'))
         free=[k for k,v in slots.items() if k not in text and k not in titles
               and v.placeholder_format.type in (P.OBJECT,P.BODY,P.PICTURE,P.TABLE,P.CHART)]
-        preferred=media_type(media[0])
-        free.sort(key=lambda k:(k!=wanted,slots[k].placeholder_format.type!=preferred,
-                                slots[k].placeholder_format.type!=P.OBJECT,-slots[k].width*slots[k].height))
-        bay=None
-        for k in free:
-            r=trim(area,box(slots[k]))
-            if min(r[2:])<=70 or any(overlap(r,a) for a in rects.values()): continue
-            if len(media)==1 and slots[k].placeholder_format.type in (preferred,P.OBJECT):
-                slot=slots[k]
-            bay=r
-            break
+        available=[(k,slots[k].placeholder_format.type.name,trim(area,box(slots[k]))) for k in free]
+        available=[v for v in available if not any(overlap(v[2],a) for a in [*rects.values(),*res])]
+        assigned=media_slots(media,available,wanted)
+        native=all(assigned)
+        bay=assigned[0][1] if native else max((r for _,_,r in available if min(r[2:])>70),
+                                               key=lambda r:r[2]*r[3],default=None)
         if not bay:
             k=wanted if wanted in rects and wanted not in titles else next((i for i in rects if i!=t),None)
             if k is not None:
@@ -417,7 +500,8 @@ def compose(deck,slide,row,q,refs,fonts):
         if obj is None: obj=slide.shapes.add_textbox(*emu(rect))
         elif rect!=box(obj): obj.left,obj.top,obj.width,obj.height=emu(rect)
         pt=write_text(obj.text_frame,content,rect,fonts['major' if role=='title' else 'minor'],role,flags,
-                      PP_ALIGN.CENTER if role=='caption' else None,literal=bool(q.get('original')),repair=repair)
+                      PP_ALIGN.CENTER if role=='caption' else None,literal=bool(q.get('original')),repair=repair,
+                      limit=pair[3] if pair and role=='body' else None)
         if obj.is_placeholder:
             if obj.placeholder_format.type==P.SUBTITLE:
                 obj.text_frame.vertical_anchor=MSO_ANCHOR.TOP
@@ -438,7 +522,11 @@ def compose(deck,slide,row,q,refs,fonts):
                                  idx=obj.placeholder_format.idx if obj.is_placeholder else None))
     for k,r in rects.items():
         place(r,text[k],'title' if k in titles or k==t else 'body',slots.get(k))
-    for item,r in zip(media,grid(bay,len(media)) if media else []):
+    regions=[]
+    if media:
+        regions=[r for _,r in assigned] if native and not repair else grid(bay,len(media))
+    for item,match,r in zip(media,assigned,regions):
+        slot=slots[match[0]] if match else None
         try:
             X,Y,W,H=r
             caption=item.get('caption')
@@ -461,8 +549,10 @@ def compose(deck,slide,row,q,refs,fonts):
                 scale=min(W/iw,H/ih)
                 a,b=iw*scale,ih*scale
                 geom=emu((X+(W-a)/2,Y+(H-b)/2,a,b))
-                if hasattr(slot,'insert_picture'):
-                    obj=slot.insert_picture(BytesIO(blob))
+                if slot is not None:
+                    # The picture API also transfers a generic content placeholder's original p:ph.
+                    ph=slot if hasattr(slot,'insert_picture') else PicturePlaceholder(slot._element,slot._parent)
+                    obj=ph.insert_picture(BytesIO(blob))
                     obj.crop_left=obj.crop_right=obj.crop_top=obj.crop_bottom=0
                     obj.left,obj.top,obj.width,obj.height=geom
                 else: obj=slide.shapes.add_picture(BytesIO(blob),*geom)
@@ -695,17 +785,16 @@ def attempt(case,plan,root,out,no_render,overview,repairs):
                     flags.append('unexpected replacement in migration')
                 migrate(old.slides[i],row,tag,flags)
             automatic=j=='auto'
+            pair=None
             if automatic:
                 if row.get('slots') or 'media_slot' in row: flags.append('explicit slots need explicit layout')
-                if 'master' not in row and 'master' not in plan:
-                    m,j=max(((n,k) for n,a in enumerate(catalog) for k in range(len(a['layouts']))),
-                            key=lambda a:choose(catalog[a[0]]['layouts'],row,i,a[1]))
-                else: j=choose(catalog[m]['layouts'],row,i)
+                m,j,pair=choose(catalog,row,i,row.get('master',plan.get('master')))
             master=d.slide_masters[m]
             layout=master.slide_layouts[j]
             s=d.slides.add_slide(layout)
             q=dict(page=i+1,logical_page=row.get("logical_page",i+1),repair=i+1 in repairs,master=m,layout=j,name=layout.name,layout_part=str(layout.part.partname),
                    master_part=str(master.part.partname),flags=flags,objects=[],_root=root,auto_layout=automatic)
+            if pair: q['columns']=pair
             if old: q['original']=i+1
             state['pages'].append(q)
             try:
